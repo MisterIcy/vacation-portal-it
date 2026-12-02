@@ -11,6 +11,7 @@ use App\Shared\Database;
 use DateMalformedStringException;
 use DateTime;
 use InvalidArgumentException;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
 class VacationsRepositoryTest extends TestCase
@@ -30,6 +31,9 @@ class VacationsRepositoryTest extends TestCase
         $expectedUpdatedAt = '2025-11-06 11:00:00';
 
         $dbMock = $this->createMock(Database::class);
+        $this->mockTransactions($dbMock);
+        $executes = [];
+        $this->recordExecutes($dbMock, $executes, [1, 1]);
         $repo = new VacationsRepository($dbMock);
         $vacation = new VacationModel(
             null,
@@ -44,22 +48,6 @@ class VacationsRepositoryTest extends TestCase
             null
         );
 
-        $dbMock->expects($this->once())
-            ->method('execute')
-            ->with(
-                $this->callback(function (string $sql) {
-                    return str_starts_with($sql, 'INSERT INTO vacations (user_id, `from`, `to`, reason, status)')
-                        && str_ends_with($sql, 'VALUES (:user_id, :from, :to, :reason, :status)');
-                }),
-                [
-                    'user_id' => $expectedUserId,
-                    'from' => $expectedFrom,
-                    'to' => $expectedTo,
-                    'reason' => $expectedReason,
-                    'status' => $expectedStatus->value,
-                ]
-            )
-            ->willReturn(1);
 
         $dbMock->expects($this->once())
             ->method('lastInsertId')
@@ -75,8 +63,13 @@ class VacationsRepositoryTest extends TestCase
                 ['created_at' => $expectedCreatedAt, 'updated_at' => $expectedUpdatedAt]
             ]);
 
-        $created = $repo->create($vacation);
+        $created = $repo->create($vacation, 77);
 
+        $this->assertCount(2, $executes);
+        $this->assertStringStartsWith('INSERT INTO vacations', $executes[0][0]);
+        $this->assertSame($expectedUserId, $executes[0][1]['user_id']);
+        $details = $this->assertLastExecuteIsAudit($executes, 'insert', 'vacations', $expectedId, 77);
+        $this->assertSame($expectedReason, $details['reason']);
         $this->assertSame($expectedId, $created->getId());
         $this->assertSame($expectedUserId, $created->getUserId());
         $this->assertNull($created->getUser());
@@ -160,14 +153,19 @@ class VacationsRepositoryTest extends TestCase
     public function testDeleteSuccess(): void
     {
         $dbMock = $this->createMock(Database::class);
+        $this->mockTransactions($dbMock);
+        $executes = [];
+        $this->recordExecutes($dbMock, $executes, [1, 1]);
         $repo = new VacationsRepository($dbMock);
 
-        $dbMock->expects($this->once())
-            ->method('execute')
-            ->with($this->equalTo('DELETE FROM vacations WHERE id = :id AND status = :status'), ['id' => 1, 'status' => VacationStatus::Pending->value])
-            ->willReturn(1);
 
-        $repo->delete(1);
+        $dbMock->expects($this->once())
+            ->method('query')
+            ->willReturn([['id' => 1, 'user_id' => 2, 'from' => '2025-12-01', 'to' => '2025-12-05', 'reason' => 'Family vacation', 'status' => 'pending', 'authorized_by' => null, 'created_at' => '2025-11-06 10:00:00', 'updated_at' => '2025-11-06 10:00:00']]);
+        $repo->delete(1, 77);
+        $this->assertSame(['DELETE FROM vacations WHERE id = :id AND status = :status', ['id' => 1, 'status' => VacationStatus::Pending->value]], $executes[0]);
+        $details = $this->assertLastExecuteIsAudit($executes, 'delete', 'vacations', 1, 77);
+        $this->assertSame('Family vacation', $details['reason']);
     }
 
     public function testDeleteNotFound(): void
@@ -176,13 +174,16 @@ class VacationsRepositoryTest extends TestCase
         $this->expectExceptionMessage('Vacation with ID 1 not found.');
 
         $dbMock = $this->createMock(Database::class);
+        $this->mockTransactions($dbMock);
+        $executes = [];
+        $this->recordExecutes($dbMock, $executes, [0]);
         $repo = new VacationsRepository($dbMock);
 
-        $dbMock->expects($this->once())
-            ->method('execute')
-            ->willReturn(0);
 
-        $repo->delete(1);
+        $dbMock->expects($this->once())
+            ->method('query')
+            ->willReturn([['id' => 1, 'user_id' => 2, 'from' => '2025-12-01', 'to' => '2025-12-05', 'reason' => 'Family vacation', 'status' => 'pending', 'authorized_by' => null, 'created_at' => '2025-11-06 10:00:00', 'updated_at' => '2025-11-06 10:00:00']]);
+        $repo->delete(1, 77);
     }
 
     /**
@@ -195,20 +196,11 @@ class VacationsRepositoryTest extends TestCase
         $newStatus = VacationStatus::Approved;
 
         $dbMock = $this->createMock(Database::class);
+        $this->mockTransactions($dbMock);
+        $executes = [];
+        $this->recordExecutes($dbMock, $executes, [1, 1]);
         $repo = new VacationsRepository($dbMock);
 
-        $dbMock->expects($this->once())
-            ->method('execute')
-            ->with(
-                $this->equalTo('UPDATE vacations SET status = :status, authorized_by = :authorized_by WHERE id = :id AND status = :old_status'),
-                [
-                    'status' => $newStatus->value,
-                    'authorized_by' => $managerId,
-                    'id' => $vacationId,
-                    'old_status' => VacationStatus::Pending->value,
-                ]
-            )
-            ->willReturn(1);
 
         $dbMock->expects($this->once())
             ->method('query')
@@ -228,6 +220,11 @@ class VacationsRepositoryTest extends TestCase
 
         $updatedVacation = $repo->updateStatus($vacationId, $managerId, $newStatus);
 
+        $this->assertCount(2, $executes);
+        $details = $this->assertLastExecuteIsAudit($executes, 'update', 'vacations', $vacationId, $managerId);
+        $this->assertSame(['old' => 'pending', 'new' => 'approved'], $details['changes']['status']); // @phpstan-ignore-line
+
+
         $this->assertSame($newStatus, $updatedVacation->getStatus());
         $this->assertSame($managerId, $updatedVacation->getAuthorizedBy());
     }
@@ -241,11 +238,11 @@ class VacationsRepositoryTest extends TestCase
         $this->expectExceptionMessage('Vacation with ID 1 not found.');
 
         $dbMock = $this->createMock(Database::class);
+        $this->mockTransactions($dbMock);
+        $executes = [];
+        $this->recordExecutes($dbMock, $executes, [0]);
         $repo = new VacationsRepository($dbMock);
 
-        $dbMock->expects($this->once())
-            ->method('execute')
-            ->willReturn(0);
 
         $repo->updateStatus(1, 2, VacationStatus::Approved);
     }
@@ -349,5 +346,50 @@ class VacationsRepositoryTest extends TestCase
         $vacations = $collection->jsonSerialize();
         $this->assertCount(1, $vacations);
         $this->assertSame($userId, $vacations[0]['user_id']);
+    }
+
+    /**
+     * Makes Database::transaction() run its callback, like the real implementation.
+     */
+    private function mockTransactions(Database&MockObject $dbMock): void
+    {
+        $dbMock->method('transaction')->willReturnCallback(fn (callable $callback) => $callback());
+    }
+
+    /**
+     * Records every execute() call as [sql, params] in $executes and returns the given row counts in order.
+     *
+     * @param list<array{string, array<string, mixed>}> $executes
+     * @param list<int> $rowCounts
+     */
+    private function recordExecutes(Database&MockObject $dbMock, array &$executes, array $rowCounts = [1, 1]): void
+    {
+        $dbMock->method('execute')->willReturnCallback(function (string $sql, array $params = []) use (&$executes, &$rowCounts): int {
+            $executes[] = [$sql, $params];
+
+            return array_shift($rowCounts) ?? 1;
+        });
+    }
+
+    /**
+     * @param list<array{string, array<string, mixed>}> $executes
+     * @return array<string, mixed>
+     */
+    private function assertLastExecuteIsAudit(array $executes, string $type, string $entityType, int $entityId, ?int $actorId): array
+    {
+        $last = end($executes);
+        $this->assertIsArray($last);
+        [$sql, $params] = $last;
+        $this->assertStringStartsWith('INSERT INTO audits', $sql);
+        $this->assertSame($type, $params['type']);
+        $this->assertSame($entityType, $params['entity_type']);
+        $this->assertSame($entityId, $params['entity_id']);
+        $this->assertSame($actorId, $params['actor_id']);
+        $this->assertIsString($params['details']);
+
+        /** @var array<string, mixed> $details */
+        $details = json_decode($params['details'], true, 512, JSON_THROW_ON_ERROR);
+
+        return $details;
     }
 }

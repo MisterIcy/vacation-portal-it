@@ -55,6 +55,34 @@ class Database
         return $stmt->rowCount();
     }
 
+    /**
+     * Runs $callback inside a transaction: commits if it returns, rolls back if it throws.
+     * If a transaction is already open, the callback simply joins it and the outermost caller commits/rolls back.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    public function transaction(callable $callback): mixed
+    {
+        if ($this->pdo->inTransaction()) {
+            return $callback();
+        }
+
+        $this->pdo->beginTransaction();
+
+        try {
+            $result = $callback();
+            $this->pdo->commit();
+
+            return $result;
+        } catch (\Throwable $e) {
+            $this->pdo->rollBack();
+
+            throw $e;
+        }
+    }
+
     public function lastInsertId(): string|false
     {
         return $this->pdo->lastInsertId();

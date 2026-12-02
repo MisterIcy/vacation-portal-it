@@ -6,6 +6,9 @@ namespace App\Domains\Users\Repositories;
 
 use App\Domains\Users\Models\UserModel;
 use App\Domains\Users\Models\UserRole;
+use App\Domains\Audit\Models\AuditEntity;
+use App\Domains\Audit\Models\AuditType;
+use App\Domains\Audit\Repositories\AuditableRepository;
 use App\Shared\Database;
 use App\Shared\ModelCollection;
 use App\Shared\Ports\PasswordHasher;
@@ -14,59 +17,69 @@ use DateTime;
 use InvalidArgumentException;
 use PDOException;
 
-readonly class UsersRepository
+readonly class UsersRepository extends AuditableRepository
 {
-    public function __construct(private Database $db, private PasswordHasher $hasher)
+    public function __construct(Database $db, private PasswordHasher $hasher)
     {
+        parent::__construct($db);
     }
 
     /**
      * @throws DateMalformedStringException
      */
-    public function create(UserModel $user): UserModel
+    public function create(UserModel $user, int $currentUserId): UserModel
     {
-        $sql = "INSERT INTO users (email, password, name, employee_code, role)
+        return $this->db->transaction(function () use ($user, $currentUserId): UserModel {
+            $sql = "INSERT INTO users (email, password, name, employee_code, role)
                 VALUES (:email, :password, :name, :employee_code, :role)";
 
-        assert(is_string($user->getPassword()));
+            assert(is_string($user->getPassword()));
 
-        try {
-            $this->db->execute($sql, [
+            try {
+                $this->db->execute($sql, [
+                    'email' => $user->getEmail(),
+                    'password' => $this->hasher->hash($user->getPassword()),
+                    'name' => $user->getName(),
+                    'employee_code' => $user->getEmployeeCode(),
+                    'role' => $user->getRole()->value,
+                ]);
+            } catch (PDOException $e) {
+                if ($e->getCode() === 23000) {
+                    throw new InvalidArgumentException("Email ('{$user->getEmail()}') or Employee code ('{$user->getEmployeeCode()}') is already in use.");
+                }
+
+                throw $e;
+            }
+
+            $id = (int) $this->db->lastInsertId();
+
+            // Fetch created_at and updated_at from DB
+            $row = $this->db->query(
+                "SELECT created_at, updated_at FROM users WHERE id = :id",
+                ['id' => $id]
+            )[0];
+
+            $createdAt = isset($row['created_at']) && is_string($row['created_at']) ? new DateTime($row['created_at']) : null;
+            $updatedAt = isset($row['updated_at']) && is_string($row['updated_at']) ? new DateTime($row['updated_at']) : null;
+
+            $this->audit(AuditType::Insert, AuditEntity::Users, $id, $currentUserId, [
                 'email' => $user->getEmail(),
-                'password' => $this->hasher->hash($user->getPassword()),
                 'name' => $user->getName(),
                 'employee_code' => $user->getEmployeeCode(),
                 'role' => $user->getRole()->value,
             ]);
-        } catch (PDOException $e) {
-            if ($e->getCode() === 23000) {
-                throw new InvalidArgumentException("Email ('{$user->getEmail()}') or Employee code ('{$user->getEmployeeCode()}') is already in use.");
-            }
 
-            throw $e;
-        }
-
-        $id = (int) $this->db->lastInsertId();
-
-        // Fetch created_at and updated_at from DB
-        $row = $this->db->query(
-            "SELECT created_at, updated_at FROM users WHERE id = :id",
-            ['id' => $id]
-        )[0];
-
-        $createdAt = isset($row['created_at']) && is_string($row['created_at']) ? new DateTime($row['created_at']) : null;
-        $updatedAt = isset($row['updated_at']) && is_string($row['updated_at']) ? new DateTime($row['updated_at']) : null;
-
-        return new UserModel(
-            $id,
-            $user->getEmail(),
-            null,
-            $user->getName(),
-            $user->getEmployeeCode(),
-            $user->getRole(),
-            $createdAt,
-            $updatedAt
-        );
+            return new UserModel(
+                $id,
+                $user->getEmail(),
+                null,
+                $user->getName(),
+                $user->getEmployeeCode(),
+                $user->getRole(),
+                $createdAt,
+                $updatedAt
+            );
+        });
     }
 
     /**
@@ -85,14 +98,28 @@ readonly class UsersRepository
         return self::mapToUserModel($row[0]);
     }
 
-    public function delete(int $id): void
+    /**
+     * @throws DateMalformedStringException
+     */
+    public function delete(int $id, int $currentUserId): void
     {
-        $sql = "DELETE FROM users WHERE id = :id";
-        $rowCount = $this->db->execute($sql, ['id' => $id]);
+        $this->db->transaction(function () use ($id, $currentUserId): void {
+            // Snapshot the user before deleting so the audit log keeps what was removed
+            $existing = $this->findById($id);
 
-        if ($rowCount === 0) {
-            throw new InvalidArgumentException("User with ID $id not found.");
-        }
+            $rowCount = $this->db->execute("DELETE FROM users WHERE id = :id", ['id' => $id]);
+
+            if ($rowCount === 0) {
+                throw new InvalidArgumentException("User with ID $id not found.");
+            }
+
+            $this->audit(AuditType::Delete, AuditEntity::Users, $id, $currentUserId, [
+                'email' => $existing->getEmail(),
+                'name' => $existing->getName(),
+                'employee_code' => $existing->getEmployeeCode(),
+                'role' => $existing->getRole()->value,
+            ]);
+        });
     }
 
     /**
@@ -117,40 +144,64 @@ readonly class UsersRepository
     /**
      * @throws DateMalformedStringException
      */
-    public function update(UserModel $user): UserModel
+    public function update(UserModel $user, int $currentUserId): UserModel
     {
         assert(is_int($user->getId()));
+        $id = $user->getId();
 
-        $fields = [
-            'email = :email',
-            'name = :name',
-            'role = :role',
-        ];
-        $params = [
-            'email' => $user->getEmail(),
-            'name' => $user->getName(),
-            'role' => $user->getRole()->value,
-            'id' => $user->getId(),
-        ];
+        return $this->db->transaction(function () use ($user, $id, $currentUserId): UserModel {
+            $before = $this->findById($id);
 
-        if ($user->getPassword() !== null) {
-            $fields[] = 'password = :password';
-            $params['password'] = $this->hasher->hash($user->getPassword());
-        }
+            $fields = [
+                'email = :email',
+                'name = :name',
+                'role = :role',
+            ];
+            $params = [
+                'email' => $user->getEmail(),
+                'name' => $user->getName(),
+                'role' => $user->getRole()->value,
+                'id' => $id,
+            ];
 
-        $sql = 'UPDATE users SET ' . implode(', ', $fields) . ' WHERE id = :id';
-
-        try {
-            $this->db->execute($sql, $params);
-        } catch (PDOException $e) {
-            if ($e->getCode() === 23000) {
-                throw new InvalidArgumentException("Email '{$user->getEmail()}' is already in use.");
+            if ($user->getPassword() !== null) {
+                $fields[] = 'password = :password';
+                $params['password'] = $this->hasher->hash($user->getPassword());
             }
 
-            throw $e;
-        }
+            $sql = 'UPDATE users SET ' . implode(', ', $fields) . ' WHERE id = :id';
 
-        return $this->findById($user->getId());
+            try {
+                $this->db->execute($sql, $params);
+            } catch (PDOException $e) {
+                if ($e->getCode() === 23000) {
+                    throw new InvalidArgumentException("Email '{$user->getEmail()}' is already in use.");
+                }
+
+                throw $e;
+            }
+
+            $after = $this->findById($id);
+
+            $changes = [];
+            $compared = [
+                'email' => [$before->getEmail(), $after->getEmail()],
+                'name' => [$before->getName(), $after->getName()],
+                'role' => [$before->getRole()->value, $after->getRole()->value],
+            ];
+            foreach ($compared as $field => [$old, $new]) {
+                if ($old !== $new) {
+                    $changes[$field] = ['old' => $old, 'new' => $new];
+                }
+            }
+            if ($user->getPassword() !== null) {
+                $changes['password'] = 'changed'; // never log the hash itself
+            }
+
+            $this->audit(AuditType::Update, AuditEntity::Users, $id, $currentUserId, ['changes' => $changes]);
+
+            return $after;
+        });
     }
 
     /**

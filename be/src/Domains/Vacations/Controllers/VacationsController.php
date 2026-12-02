@@ -79,7 +79,7 @@ readonly class VacationsController
             VacationStatus::Pending
         );
 
-        $vacationModel = $this->vacationsRepository->create($vacationModel);
+        $vacationModel = $this->vacationsRepository->create($vacationModel, $authenticatedUser->getId());
 
         return new JsonResponse($vacationModel, 201);
     }
@@ -104,7 +104,7 @@ readonly class VacationsController
             return new JsonErrorResponse(400, 'Only pending vacations can be deleted.');
         }
 
-        $this->vacationsRepository->delete($vacationId);
+        $this->vacationsRepository->delete($vacationId, $authenticatedUser->getId());
 
         return new JsonResponse('', 204);
     }
