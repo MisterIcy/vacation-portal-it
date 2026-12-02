@@ -59,6 +59,15 @@ The following test users can be used to log in:
        -H "Content-Type: application/json" \
        -d '{"email": "manager@example.com", "password": "managerpass123"}'
      ```
+     for Powershell:
+     ---------------
+     curl.exe -v -X POST http://localhost:8080/auth/login -H "Content-Type: application/json" -d '{"email": "manager@example.com", "password": "managerpass123"}'
+
+      GetUsers:
+      $BASE_URL = "http://localhost:8080"
+      $MANAGER_TOKEN = (curl.exe -s -X POST "$BASE_URL/auth/login" -H "Content-Type: application/json" -d '{"email": "manager@example.com", "password": "managerpass123"}' | ConvertFrom-Json).token
+      curl.exe -X GET -H "Authorization: Bearer $MANAGER_TOKEN" "$BASE_URL/users"
+
    - Alternatively you can use the `./test_routes.sh` script inside the `be` folder to test all the API routes.
 
 Refer to the `run` script for more details on each command.

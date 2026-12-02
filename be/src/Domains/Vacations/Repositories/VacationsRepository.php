@@ -8,18 +8,16 @@ use App\Domains\Users\Models\UserModel;
 use App\Domains\Users\Repositories\UsersRepository;
 use App\Domains\Vacations\Models\VacationModel;
 use App\Domains\Vacations\Models\VacationStatus;
-use App\Shared\Database;
+use App\Domains\Audit\Models\AuditEntity;
+use App\Domains\Audit\Models\AuditType;
+use App\Domains\Audit\Repositories\AuditableRepository;
 use App\Shared\ModelCollection;
 use DateMalformedStringException;
 use DateTime;
 use InvalidArgumentException;
 
-readonly class VacationsRepository
+readonly class VacationsRepository extends AuditableRepository
 {
-    public function __construct(private Database $db)
-    {
-    }
-
     /**
      * @throws DateMalformedStringException
      */
@@ -88,70 +86,105 @@ readonly class VacationsRepository
      */
     public function updateStatus(int $id, int $managerId, VacationStatus $status): VacationModel
     {
-        $sql = "UPDATE vacations SET status = :status, authorized_by = :authorized_by WHERE id = :id AND status = :old_status";
-        $rowCount = $this->db->execute($sql, [
-            'status' => $status->value,
-            'authorized_by' => $managerId,
-            'id' => $id,
-            'old_status' => VacationStatus::Pending->value
-        ]);
+        return $this->db->transaction(function () use ($id, $managerId, $status): VacationModel {
+            $sql = "UPDATE vacations SET status = :status, authorized_by = :authorized_by WHERE id = :id AND status = :old_status";
+            $rowCount = $this->db->execute($sql, [
+                'status' => $status->value,
+                'authorized_by' => $managerId,
+                'id' => $id,
+                'old_status' => VacationStatus::Pending->value
+            ]);
 
-        if ($rowCount === 0) {
-            throw new InvalidArgumentException("Vacation with ID $id not found.");
-        }
+            if ($rowCount === 0) {
+                throw new InvalidArgumentException("Vacation with ID $id not found.");
+            }
 
-        return $this->findById($id);
+            $this->audit(AuditType::Update, AuditEntity::Vacations, $id, $managerId, [
+                'changes' => [
+                    'status' => ['old' => VacationStatus::Pending->value, 'new' => $status->value],
+                    'authorized_by' => ['old' => null, 'new' => $managerId],
+                ],
+            ]);
+
+            return $this->findById($id);
+        });
     }
 
     /**
      * @throws DateMalformedStringException
      */
-    public function create(VacationModel $vacationModel): VacationModel
+    public function create(VacationModel $vacationModel, int $currentUserId): VacationModel
     {
-        $sql = "INSERT INTO vacations (user_id, `from`, `to`, reason, status)
+        return $this->db->transaction(function () use ($vacationModel, $currentUserId): VacationModel {
+            $sql = "INSERT INTO vacations (user_id, `from`, `to`, reason, status)
                 VALUES (:user_id, :from, :to, :reason, :status)";
 
-        $this->db->execute($sql, [
-            'user_id' => $vacationModel->getUserId(),
-            'from' => $vacationModel->getFrom()->format('Y-m-d'),
-            'to' => $vacationModel->getTo()->format('Y-m-d'),
-            'reason' => $vacationModel->getReason(),
-            'status' => $vacationModel->getStatus()->value,
-        ]);
+            $this->db->execute($sql, [
+                'user_id' => $vacationModel->getUserId(),
+                'from' => $vacationModel->getFrom()->format('Y-m-d'),
+                'to' => $vacationModel->getTo()->format('Y-m-d'),
+                'reason' => $vacationModel->getReason(),
+                'status' => $vacationModel->getStatus()->value,
+            ]);
 
-        $id = (int) $this->db->lastInsertId();
+            $id = (int) $this->db->lastInsertId();
 
-        // Fetch created_at and updated_at from DB
-        $row = $this->db->query(
-            "SELECT created_at, updated_at FROM vacations WHERE id = :id",
-            ['id' => $id]
-        )[0];
+            // Fetch created_at and updated_at from DB
+            $row = $this->db->query(
+                "SELECT created_at, updated_at FROM vacations WHERE id = :id",
+                ['id' => $id]
+            )[0];
 
-        $createdAt = isset($row['created_at']) && is_string($row['created_at']) ? new DateTime($row['created_at']) : null;
-        $updatedAt = isset($row['updated_at']) && is_string($row['updated_at']) ? new DateTime($row['updated_at']) : null;
+            $createdAt = isset($row['created_at']) && is_string($row['created_at']) ? new DateTime($row['created_at']) : null;
+            $updatedAt = isset($row['updated_at']) && is_string($row['updated_at']) ? new DateTime($row['updated_at']) : null;
 
-        return new VacationModel(
-            $id,
-            $vacationModel->getUserId(),
-            $vacationModel->getUser(),
-            $vacationModel->getFrom(),
-            $vacationModel->getTo(),
-            $vacationModel->getReason(),
-            $vacationModel->getStatus(),
-            $vacationModel->getAuthorizedBy(),
-            $createdAt,
-            $updatedAt
-        );
+            $this->audit(AuditType::Insert, AuditEntity::Vacations, $id, $currentUserId, [
+                'user_id' => $vacationModel->getUserId(),
+                'from' => $vacationModel->getFrom()->format('Y-m-d'),
+                'to' => $vacationModel->getTo()->format('Y-m-d'),
+                'reason' => $vacationModel->getReason(),
+                'status' => $vacationModel->getStatus()->value,
+            ]);
+
+            return new VacationModel(
+                $id,
+                $vacationModel->getUserId(),
+                $vacationModel->getUser(),
+                $vacationModel->getFrom(),
+                $vacationModel->getTo(),
+                $vacationModel->getReason(),
+                $vacationModel->getStatus(),
+                $vacationModel->getAuthorizedBy(),
+                $createdAt,
+                $updatedAt
+            );
+        });
     }
 
-    public function delete(int $id): void
+    /**
+     * @throws DateMalformedStringException
+     */
+    public function delete(int $id, int $currentUserId): void
     {
-        $sql = "DELETE FROM vacations WHERE id = :id AND status = :status";
-        $rowCount = $this->db->execute($sql, ['id' => $id, 'status' => VacationStatus::Pending->value]);
+        $this->db->transaction(function () use ($id, $currentUserId): void {
+            // Snapshot the vacation before deleting so the audit log keeps what was removed
+            $existing = $this->findById($id);
 
-        if ($rowCount === 0) {
-            throw new InvalidArgumentException("Vacation with ID $id not found.");
-        }
+            $sql = "DELETE FROM vacations WHERE id = :id AND status = :status";
+            $rowCount = $this->db->execute($sql, ['id' => $id, 'status' => VacationStatus::Pending->value]);
+
+            if ($rowCount === 0) {
+                throw new InvalidArgumentException("Vacation with ID $id not found.");
+            }
+
+            $this->audit(AuditType::Delete, AuditEntity::Vacations, $id, $currentUserId, [
+                'user_id' => $existing->getUserId(),
+                'from' => $existing->getFrom()->format('Y-m-d'),
+                'to' => $existing->getTo()->format('Y-m-d'),
+                'reason' => $existing->getReason(),
+                'status' => $existing->getStatus()->value,
+            ]);
+        });
     }
 
     /**

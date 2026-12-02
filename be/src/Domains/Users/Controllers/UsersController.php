@@ -29,6 +29,7 @@ readonly class UsersController
     public function create(ServerRequestInterface $request): ResponseInterface
     {
         $this->requireManager($request);
+        $authenticatedUser = $this->accessControl->getAuthenticatedUserModelFromRequest($request);
 
         /** @var array<string, string> $body */
         $body = json_decode((string) $request->getBody(), true, 512, JSON_THROW_ON_ERROR);
@@ -42,7 +43,7 @@ readonly class UsersController
             UserRole::from($body['role'] ?? 'employee')
         );
 
-        $userModel = $this->usersRepository->create($userModel);
+        $userModel = $this->usersRepository->create($userModel, $authenticatedUser->getId());
 
         return new JsonResponse($userModel, 201);
     }
@@ -125,6 +126,7 @@ readonly class UsersController
     public function update(ServerRequestInterface $request, array $params): ResponseInterface
     {
         $this->requireManager($request);
+        $authenticatedUser = $this->accessControl->getAuthenticatedUserModelFromRequest($request);
 
         /** @var array<string, string> $body */
         $body = json_decode((string) $request->getBody(), true, 512, JSON_THROW_ON_ERROR);
@@ -139,14 +141,14 @@ readonly class UsersController
             UserRole::from($body['role'] ?? $existingUserModel->getRole()->value)
         );
 
-        $userModel = $this->usersRepository->update($userModel);
+        $userModel = $this->usersRepository->update($userModel, $authenticatedUser->getId());
 
         return new JsonResponse($userModel, 200);
     }
 
     /**
      * @param array{id: int} $params
-     * @throws ForbiddenException
+     * @throws ForbiddenException|DateMalformedStringException
      */
     public function delete(ServerRequestInterface $request, array $params): ResponseInterface
     {
@@ -158,7 +160,7 @@ readonly class UsersController
             return new JsonErrorResponse(400, 'You cannot delete your own account');
         }
 
-        $this->usersRepository->delete($userId);
+        $this->usersRepository->delete($userId, $authenticatedUser->getId());
 
         return new JsonResponse('', 204);
     }
